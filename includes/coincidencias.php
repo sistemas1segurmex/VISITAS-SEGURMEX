@@ -29,6 +29,25 @@ require_once __DIR__ . '/helpers.php';
 require_once __DIR__ . '/muestras.php'; // responsablesMuestras, crearAviso, correo
 require_once __DIR__ . '/fcm.php';
 
+if (!function_exists('vsSetQuitaClienteFinanzas')) {
+    /**
+     * ', cliente_directo = false' si el ERP ya tiene la marca de Cliente de Finanzas
+     * (cliente sin vendedora; migración 20261130190000 del ERP), '' si no. Se agrega
+     * al UPDATE que le asigna vendedor a un cliente del ERP: la base no deja que un
+     * Cliente de Finanzas tenga vendedor (ck_clientes_directo_sin_agente).
+     */
+    function vsSetQuitaClienteFinanzas(PDO $db): string {
+        static $tiene = [];
+        $k = spl_object_id($db);
+        if (!isset($tiene[$k])) {
+            $st = $db->prepare("SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'clientes' AND column_name = 'cliente_directo'");
+            $st->execute();
+            $tiene[$k] = (bool)$st->fetchColumn();
+        }
+        return $tiene[$k] ? ', cliente_directo = false' : '';
+    }
+}
+
 const COINC_RADIO_METROS       = 150;  // GPS "mismo lugar"
 const COINC_RADIO_SIN_MUNICIPIO = 2000; // si a alguno le falta municipio, se usa cercanía como "misma zona"
 const COINC_SIMILITUD_NOMBRE   = 80;   // 0-100, similar_text()
@@ -209,7 +228,8 @@ function coincBuscarEnErp(PDO $db, int $vendedorId, string $nombre, string $tel,
         $st = $db->prepare("
             SELECT 'erp_cliente' AS tipo, c.id, c.razon_social AS nombre, c.nombre_comercial AS nombre2,
                    (to_jsonb(c) ->> 'telefono') AS tel1, (to_jsonb(c) ->> 'whatsapp') AS tel2,
-                   c.cp, m.nombre AS municipio, c.colonia, c.id_agente AS dueno_id
+                   c.cp, m.nombre AS municipio, c.colonia, c.id_agente AS dueno_id,
+                   (to_jsonb(c) ->> 'cliente_directo') AS cliente_fin
               FROM public.clientes c
               LEFT JOIN public.municipios m ON m.id = c.id_municipio
              WHERE c.estatus = 1 AND c.id_agente IS DISTINCT FROM ?
@@ -265,7 +285,9 @@ function coincBuscarEnErp(PDO $db, int $vendedorId, string $nombre, string $tel,
                 'direccion'       => trim(implode(', ', array_filter([(string)($c['colonia'] ?? ''), (string)($c['municipio'] ?? ''), (string)($c['cp'] ?? '')]))) ?: 'Sin dirección en el ERP',
                 'municipio'       => (string)($c['municipio'] ?? ''),
                 'vendedor_id'     => null,
-                'vendedor_nombre' => $nombresVend[$duenoId] ?? 'Sin vendedor',
+                'vendedor_nombre' => $nombresVend[$duenoId]
+                                     ?? ($c['tipo'] === 'erp_cliente' && in_array($c['cliente_fin'] ?? null, ['true', 't', '1'], true)
+                                         ? 'Cliente de Finanzas' : 'Sin vendedor'),
                 'razon'           => implode(' · ', $razones) . ' (' . COINC_TIPOS_ERP[$c['tipo']] . ')',
             ];
         }
@@ -520,7 +542,8 @@ function coincPasarRegistroErp(PDO $db, array $fila, int $clienteNuevoId, int $v
         $st = $db->prepare('SELECT id_agente FROM public.clientes WHERE id = ?');
         $st->execute([$erpId]);
         $hecho['correo_anterior'] = $correoDe(($a = $st->fetchColumn()) ? (int)$a : null);
-        $st = $db->prepare('UPDATE public.clientes SET id_agente = ? WHERE id = ? AND id_agente IS DISTINCT FROM ?');
+        // Un Cliente de Finanzas (sin vendedor) deja de serlo en el mismo UPDATE.
+        $st = $db->prepare('UPDATE public.clientes SET id_agente = ?' . vsSetQuitaClienteFinanzas($db) . ' WHERE id = ? AND id_agente IS DISTINCT FROM ?');
         $st->execute([$ue['id'], $erpId, $ue['id']]);
         $hecho['cliente_erp'] = $st->rowCount();
         $db->prepare("UPDATE clientes SET id_cliente_erp = ?, etapa = 'convertido', etapa_actualizada_en = CURRENT_TIMESTAMP WHERE id = ?")

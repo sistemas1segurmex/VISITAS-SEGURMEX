@@ -21,6 +21,25 @@
 require_once __DIR__ . '/cotizador_helpers.php';
 require_once __DIR__ . '/db_erp.php';
 
+if (!function_exists('vsSetQuitaClienteFinanzas')) {
+    /**
+     * ', cliente_directo = false' si el ERP ya tiene la marca de Cliente de Finanzas
+     * (cliente sin vendedora; migración 20261130190000 del ERP), '' si no. Se agrega
+     * al UPDATE que le asigna vendedor a un cliente del ERP: la base no deja que un
+     * Cliente de Finanzas tenga vendedor (ck_clientes_directo_sin_agente).
+     */
+    function vsSetQuitaClienteFinanzas(PDO $db): string {
+        static $tiene = [];
+        $k = spl_object_id($db);
+        if (!isset($tiene[$k])) {
+            $st = $db->prepare("SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'clientes' AND column_name = 'cliente_directo'");
+            $st->execute();
+            $tiene[$k] = (bool)$st->fetchColumn();
+        }
+        return $tiene[$k] ? ', cliente_directo = false' : '';
+    }
+}
+
 /** Marca en las notas del enlace (la reconoce el ERP: config.php MARCA_INVITACION_CANCELADA). */
 const MARCA_ENLACE_CANCELADO = '[Cancelado: ';
 
@@ -154,7 +173,8 @@ function reasignarEnErp(PDO $db, int $existenteId, int $vendedorNuevoId, string 
 
             // 4) Ya es cliente del ERP: cambia su agente.
             if ($idClienteErp) {
-                $st = $dbErp->prepare('UPDATE clientes SET id_agente = ? WHERE id = ? AND id_agente IS DISTINCT FROM ?');
+                // Un Cliente de Finanzas (sin vendedor) deja de serlo en el mismo UPDATE.
+                $st = $dbErp->prepare('UPDATE clientes SET id_agente = ?' . vsSetQuitaClienteFinanzas($dbErp) . ' WHERE id = ? AND id_agente IS DISTINCT FROM ?');
                 $st->execute([$ue['id'], $idClienteErp, $ue['id']]);
                 $hecho['cliente_erp'] = $st->rowCount();
             }
